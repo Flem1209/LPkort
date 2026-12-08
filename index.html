@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="da">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lokalplaner i Fredericia Kommune</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+  #kort { position: fixed; inset: 0; height: 100dvh; }
+  #titel { position: fixed; top: 0; left: 0; right: 0; z-index: 2; margin: 0; padding: 8px 12px;
+           font-size: 1.1rem; background: rgba(255,255,255,.92); box-shadow: 0 1px 4px rgba(0,0,0,.2); }
+  #besked { position: fixed; top: 48px; left: 12px; right: 12px; z-index: 2; display: none;
+            padding: 8px 12px; background: #fff3cd; border-radius: 6px; }
+  .maplibregl-popup-content { max-width: min(300px, 85vw); max-height: 50dvh; overflow: auto; }
+
+  #signatur {
+    position: fixed; left: 12px; bottom: 70px; z-index: 2;
+    width: min(270px, calc(100vw - 85px));
+    background: rgba(255,255,255,.96); border-radius: 8px;
+    box-shadow: 0 1px 6px #0003;
+  }
+  #signatur summary {
+    min-height: 44px; box-sizing: border-box; padding: 12px;
+    cursor: pointer; font-weight: bold;
+  }
+  #signaturliste { max-height: 30dvh; overflow: auto; padding: 0 12px 8px; }
+  .signaturpunkt { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+  .farve { width: 22px; height: 18px; border: 1px solid #555; flex-shrink: 0; }
+  .oplysning { margin: 8px 0; overflow-wrap: anywhere; }
+  .planlink { display: flex; align-items: center; min-height: 44px; }
+</style>
+</head>
+<body>
+<h1 id="titel">Lokalplaner i Fredericia Kommune</h1>
+<div id="besked" role="status"></div>
+<div id="kort"></div>
+<details id="signatur" open>
+  <summary>Generel anvendelse</summary>
+  <div id="signaturliste">Indlæser data …</div>
+</details>
+<script>
+const kort = new maplibregl.Map({
+  container: 'kort',
+  style: 'https://tiles.openfreemap.org/styles/positron',
+  bounds: [[9.50, 55.48], [9.86, 55.68]], // erstat med områdets [[vest, syd], [øst, nord]]
+  attributionControl: false
+});
+kort.addControl(new maplibregl.AttributionControl({
+  compact: false, // kreditering skal altid være synlig
+  customAttribution: ['Plandata.dk']
+}));
+kort.addControl(new maplibregl.NavigationControl(), 'bottom-right');
+
+function visBesked(tekst) {
+  const el = document.getElementById('besked');
+  el.textContent = tekst;
+  el.style.display = 'block';
+}
+
+// Kildernes navne til fejlbeskeder
+const kildenavne = {};
+function tilføjKilde(id, navn, kilde) {
+  kildenavne[id] = navn;
+  kort.addSource(id, kilde);
+}
+
+kort.on('error', hændelse => {
+  console.error(hændelse.error);
+  const navn = kildenavne[hændelse.sourceId];
+  visBesked(navn ? 'Kunne ikke hente data fra ' + navn + '. Prøv at genindlæse siden.'
+                 : 'Der skete en fejl på kortet. Prøv at genindlæse siden.');
+});
+
+kort.on('load', () => {
+  visBesked('Indlæser data …');
+
+  const filter = 'komnr = 607';
+  const adresse =
+    'https://geoserver.plandata.dk/geoserver/wfs' +
+    '?service=WFS&version=2.0.0&request=GetFeature' +
+    '&typeNames=theme_pdk_lokalplan_vedtaget' +
+    '&outputFormat=application/json&srsName=EPSG:4326' +
+    '&cql_filter=' + encodeURIComponent(filter);
+
+  tilføjKilde('lokalplaner', 'Plandata.dk', {
+    type: 'geojson',
+    data: adresse
+  });
+
+  kort.addLayer({
+    id: 'planflader',
+    type: 'fill',
+    source: 'lokalplaner',
+    paint: {
+      'fill-color': '#aaaaaa',
+      'fill-opacity': 0.55
+    }
+  });
+
+  kort.addLayer({
+    id: 'plankanter',
+    type: 'line',
+    source: 'lokalplaner',
+    paint: {
+      'line-color': '#39434d',
+      'line-width': 1.2
+    }
+  });
+
+  const palet = [
+    '#4477AA', '#EE6677', '#228833', '#CCBB44',
+    '#66CCEE', '#AA3377', '#EE8866', '#44AA99',
+    '#999933', '#882255', '#661100', '#6699CC'
+  ];
+  const kategorier = new Set();
+  let sidsteSignatur = '';
+  let dataIndlæst = false;
+
+  function anvendelse(felter) {
+    const værdi = felter.anvgen;
+    return værdi === null || værdi === undefined || værdi === ''
+      ? 'Ikke oplyst' : String(værdi);
+  }
+
+  function opdaterSignatur() {
+    if (!kort.isSourceLoaded('lokalplaner')) return;
+
+    const objekter = kort.querySourceFeatures('lokalplaner');
+    objekter.forEach(objekt => kategorier.add(anvendelse(objekt.properties)));
+
+    if (!dataIndlæst) {
+      dataIndlæst = true;
+      document.getElementById('besked').style.display = 'none';
+    }
+
+    if (!kategorier.size) {
+      document.getElementById('signaturliste').textContent =
+        'Ingen planområder i den aktuelle kortvisning. Prøv at zoome ud.';
+      return;
+    }
+
+    const værdier = [...kategorier].sort((a, b) =>
+      a.localeCompare(b, 'da', { numeric: true })
+    );
+    const nøgle = JSON.stringify(værdier);
+    if (nøgle === sidsteSignatur) return;
+    sidsteSignatur = nøgle;
+
+    const udtryk = [
+      'match',
+      ['to-string', ['coalesce', ['get', 'anvgen'], 'Ikke oplyst']]
+    ];
+    const liste = document.getElementById('signaturliste');
+    liste.replaceChildren();
+
+    værdier.forEach((værdi, nummer) => {
+      const farve = værdi === 'Ikke oplyst'
+        ? '#aaaaaa'
+        : nummer < palet.length
+          ? palet[nummer]
+          : 'hsl(' + ((nummer * 137.508) % 360) + ',60%,55%)';
+
+      udtryk.push(værdi, farve);
+      if (værdi === 'Ikke oplyst') udtryk.push('', farve);
+
+      const række = document.createElement('div');
+      række.className = 'signaturpunkt';
+
+      const prøve = document.createElement('span');
+      prøve.className = 'farve';
+      prøve.style.backgroundColor = farve;
+      prøve.setAttribute('aria-hidden', 'true');
+
+      const tekst = document.createElement('span');
+      tekst.textContent = værdi === 'Ikke oplyst'
+        ? værdi : 'Anvendelse: ' + værdi;
+
+      række.append(prøve, tekst);
+      liste.append(række);
+    });
+
+    udtryk.push('#aaaaaa');
+    kort.setPaintProperty('planflader', 'fill-color', udtryk);
+  }
+
+  kort.on('sourcedata', hændelse => {
+    if (hændelse.sourceId === 'lokalplaner') opdaterSignatur();
+  });
+  kort.on('idle', opdaterSignatur);
+
+  function førsteVærdi(felter, navne) {
+    for (const navn of navne) {
+      if (felter[navn] !== undefined &&
+          felter[navn] !== null &&
+          felter[navn] !== '') return String(felter[navn]);
+    }
+    return '';
+  }
+
+  kort.on('click', 'planflader', hændelse => {
+    const felter = hændelse.features[0].properties;
+    const indhold = document.createElement('div');
+
+    const overskrift = document.createElement('h2');
+    overskrift.style.fontSize = '1.05rem';
+    overskrift.textContent =
+      førsteVærdi(felter, ['plannavn', 'plan_navn', 'navn']) || 'Lokalplan';
+    indhold.append(overskrift);
+
+    function tilføjOplysning(navn, værdi) {
+      const afsnit = document.createElement('p');
+      afsnit.className = 'oplysning';
+      const etiket = document.createElement('strong');
+      etiket.textContent = navn + ': ';
+      afsnit.append(etiket, document.createTextNode(værdi));
+      indhold.append(afsnit);
+    }
+
+    tilføjOplysning('Generel anvendelse', anvendelse(felter));
+    tilføjOplysning('Kommune', 'Fredericia (607)');
+
+    const nummer = førsteVærdi(felter, ['plannr', 'plan_nr', 'planid']);
+    if (nummer) tilføjOplysning('Plannummer eller plan-id', nummer);
+
+    const dokument = førsteVærdi(felter, [
+      'doklink', 'dokumentlink', 'link', 'url'
+    ]);
+    let gyldigtLink = null;
+    try {
+      const url = new URL(dokument);
+      if (url.protocol === 'https:' || url.protocol === 'http:') {
+        gyldigtLink = url.href;
+      }
+    } catch (_) {}
+
+    if (gyldigtLink) {
+      const link = document.createElement('a');
+      link.className = 'planlink';
+      link.href = gyldigtLink;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = 'Åbn plandokument';
+      indhold.append(link);
+    } else {
+      tilføjOplysning('Plandokument', 'Intet genkendt dokumentlink i data');
+    }
+
+    new maplibregl.Popup({ maxWidth: '300px' })
+      .setLngLat(hændelse.lngLat)
+      .setDOMContent(indhold)
+      .addTo(kort);
+  });
+});
+</script>
+</body>
+</html>
